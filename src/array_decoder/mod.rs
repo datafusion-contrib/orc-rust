@@ -296,6 +296,10 @@ pub struct NaiveStripeDecoder {
     number_of_rows: usize,
     row_selection: Option<RowSelection>,
     selection_index: usize,
+    /// Rows of the selector at `selection_index` that are still unread. A selector can
+    /// span several batches, so the remaining length is tracked across calls instead of
+    /// being compared against the selector's original length.
+    selection_remaining: usize,
 }
 
 impl NaiveStripeDecoder {
@@ -304,10 +308,12 @@ impl NaiveStripeDecoder {
     /// Behavior:
     /// - Iterates `RowSelection` segments (skip/select) starting at `selection_index`.
     /// - For skip segments: clamp to remaining rows in this stripe, advance decoders via
-    ///   `skip_rows(actual_skip)`, and advance `index`. If the segment is fully consumed,
-    ///   increment `selection_index`.
-    /// - For select segments: decode up to `min(row_count, batch_size, remaining_in_stripe)`,
-    ///   advance `index`, update `selection_index` if fully consumed, and return the batch.
+    ///   `skip_rows(actual_skip)`, and advance `index`.
+    /// - For select segments: decode up to `min(unread rows of the segment, batch_size,
+    ///   remaining_in_stripe)`, advance `index`, and return the batch.
+    /// - `selection_remaining` counts the rows of the current segment that are still unread,
+    ///   so a segment longer than the batch size is consumed over several calls. The segment
+    ///   is left once that counter reaches zero.
     /// - If a segment requests rows beyond the end of the stripe, it is skipped (advancing
     ///   `selection_index`) without touching decoders.
     fn next_with_row_selection(&mut self) -> Option<Result<RecordBatch>> {
@@ -322,13 +328,26 @@ impl NaiveStripeDecoder {
                 (selector.skip, selector.row_count)
             };
 
+            if self.selection_remaining == 0 {
+                // First call for this selector; it may take several batches to consume.
+                self.selection_remaining = row_count;
+            }
+
+            if self.selection_remaining == 0 {
+                // Empty selector; try the next one
+                self.selection_index += 1;
+                continue;
+            }
+
+            let remaining = self.number_of_rows - self.index;
+
             if is_skip {
-                let remaining = self.number_of_rows - self.index;
-                let actual_skip = row_count.min(remaining);
+                let actual_skip = self.selection_remaining.min(remaining);
 
                 if actual_skip == 0 {
                     // Nothing to skip in this stripe; try next selector
                     self.selection_index += 1;
+                    self.selection_remaining = 0;
                     continue;
                 }
 
@@ -337,25 +356,26 @@ impl NaiveStripeDecoder {
                     return Some(Err(e));
                 }
                 self.index += actual_skip;
+                self.selection_remaining -= actual_skip;
 
-                if actual_skip >= row_count {
+                if self.selection_remaining == 0 {
                     self.selection_index += 1;
                 }
             } else {
-                let rows_to_read = row_count.min(self.batch_size);
-                let remaining = self.number_of_rows - self.index;
-                let actual_rows = rows_to_read.min(remaining);
+                let actual_rows = self.selection_remaining.min(self.batch_size).min(remaining);
 
                 if actual_rows == 0 {
                     // Nothing to read from this selector in this stripe; advance selector
                     self.selection_index += 1;
+                    self.selection_remaining = 0;
                     continue;
                 }
 
                 let record = self.decode_next_batch(actual_rows).transpose()?;
                 self.index += actual_rows;
+                self.selection_remaining -= actual_rows;
 
-                if actual_rows >= row_count {
+                if self.selection_remaining == 0 {
                     self.selection_index += 1;
                 }
                 return Some(record);
@@ -590,6 +610,7 @@ impl NaiveStripeDecoder {
             number_of_rows,
             row_selection,
             selection_index: 0,
+            selection_remaining: 0,
         })
     }
 
