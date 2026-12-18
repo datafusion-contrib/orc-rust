@@ -371,6 +371,77 @@ fn test_row_selection_with_compression() {
     assert_eq!(total_rows, 20);
 }
 
+#[test]
+fn test_row_selection_select_run_longer_than_batch_size() {
+    // A select run that spans several batches must not read into the following skip.
+    let path = basic_path("test.orc");
+
+    // Rows 0..3 are selected, rows 3..5 are skipped.
+    let selection =
+        || -> RowSelection { vec![RowSelector::select(3), RowSelector::skip(2)].into() };
+
+    let expected = {
+        let f = File::open(&path).expect("no file found");
+        let reader = ArrowReaderBuilder::try_new(f)
+            .unwrap()
+            .with_row_selection(selection())
+            .build();
+        let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
+        pretty::pretty_format_batches(&batches).unwrap().to_string()
+    };
+
+    for batch_size in [1, 2] {
+        let f = File::open(&path).expect("no file found");
+        let reader = ArrowReaderBuilder::try_new(f)
+            .unwrap()
+            .with_batch_size(batch_size)
+            .with_row_selection(selection())
+            .build();
+
+        let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+
+        assert_eq!(
+            total_rows, 3,
+            "batch_size {batch_size} read {total_rows} rows"
+        );
+        assert!(
+            batches.iter().all(|b| b.num_rows() <= batch_size),
+            "batch_size {batch_size} produced a batch larger than the batch size"
+        );
+        assert_eq!(
+            pretty::pretty_format_batches(&batches).unwrap().to_string(),
+            expected,
+            "batch_size {batch_size} returned different rows"
+        );
+    }
+}
+
+#[test]
+fn test_row_selection_shorter_than_stripe_with_small_batch_size() {
+    // A selection that ends before the stripe does must not read the remaining rows.
+    let path = basic_path("test.orc");
+
+    let selection = || -> RowSelection { vec![RowSelector::select(3)].into() };
+
+    for batch_size in [1, 2] {
+        let f = File::open(&path).expect("no file found");
+        let reader = ArrowReaderBuilder::try_new(f)
+            .unwrap()
+            .with_batch_size(batch_size)
+            .with_row_selection(selection())
+            .build();
+
+        let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+
+        assert_eq!(
+            total_rows, 3,
+            "batch_size {batch_size} read {total_rows} rows"
+        );
+    }
+}
+
 #[cfg(feature = "async")]
 #[tokio::test]
 async fn test_row_selection_async() {
@@ -663,4 +734,32 @@ async fn test_row_selection_async_with_compression() {
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
 
     assert_eq!(total_rows, 20);
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn test_row_selection_async_select_run_longer_than_batch_size() {
+    // A select run that spans several batches must not read into the following skip.
+    let path = basic_path("test.orc");
+
+    for batch_size in [1, 2] {
+        let f = tokio::fs::File::open(&path).await.unwrap();
+
+        let selection: RowSelection = vec![RowSelector::select(3), RowSelector::skip(2)].into();
+
+        let reader = ArrowReaderBuilder::try_new_async(f)
+            .await
+            .unwrap()
+            .with_batch_size(batch_size)
+            .with_row_selection(selection)
+            .build_async();
+
+        let batches = reader.try_collect::<Vec<_>>().await.unwrap();
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+
+        assert_eq!(
+            total_rows, 3,
+            "batch_size {batch_size} read {total_rows} rows"
+        );
+    }
 }
