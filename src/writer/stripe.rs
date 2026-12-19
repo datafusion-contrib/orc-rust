@@ -19,7 +19,7 @@ use std::io::Write;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::{
-    DataType as ArrowDataType, FieldRef, SchemaRef, TimeUnit, TimestampMicrosecondType,
+    DataType as ArrowDataType, SchemaRef, TimeUnit, TimestampMicrosecondType,
     TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
 };
 use prost::Message;
@@ -33,8 +33,8 @@ use crate::proto;
 use super::column::{
     BinaryColumnEncoder, BooleanColumnEncoder, ByteColumnEncoder, ColumnStripeEncoder,
     DateColumnEncoder, DoubleColumnEncoder, FloatColumnEncoder, Int16ColumnEncoder,
-    Int32ColumnEncoder, Int64ColumnEncoder, LargeBinaryColumnEncoder, LargeStringColumnEncoder,
-    StringColumnEncoder, TimestampColumnEncoder,
+    Int32ColumnEncoder, Int64ColumnEncoder, LargeBinaryColumnEncoder, LargeListColumnEncoder,
+    LargeStringColumnEncoder, ListColumnEncoder, StringColumnEncoder, TimestampColumnEncoder,
 };
 use super::{ColumnEncoding, StreamType};
 
@@ -71,7 +71,8 @@ impl From<&StripeInformation> for proto::StripeInformation {
 /// entire stripe to the underlying writer.
 pub struct StripeWriter<W> {
     writer: W,
-    /// Flattened columns, in order of their column ID.
+    /// One encoder per top-level field, in schema order. A nested column's
+    /// encoder holds its children; column IDs are given in pre-order.
     columns: Vec<Box<dyn ColumnStripeEncoder>>,
     pub row_count: usize,
     compressor: Compressor,
@@ -93,7 +94,11 @@ impl<W: Write> StripeWriter<W> {
         compressor: Compressor,
         timezone: Option<String>,
     ) -> Self {
-        let columns = schema.fields().iter().map(create_encoder).collect();
+        let columns = schema
+            .fields()
+            .iter()
+            .map(|field| create_encoder(field.data_type()))
+            .collect();
         Self {
             writer,
             columns,
@@ -128,7 +133,7 @@ impl<W: Write> StripeWriter<W> {
         let child_column_encodings = self
             .columns
             .iter()
-            .map(|c| c.column_encoding())
+            .flat_map(|c| c.column_encodings())
             .collect::<Vec<_>>();
         column_encodings.extend(child_column_encodings);
         let column_encodings = column_encodings.iter().map(From::from).collect();
@@ -136,12 +141,15 @@ impl<W: Write> StripeWriter<W> {
         // Root type won't have any streams
         let mut written_streams = vec![];
         let mut data_length = 0;
-        for (index, c) in self.columns.iter_mut().enumerate() {
-            // Offset by 1 to account for root of 0
-            let column = index + 1;
-            let streams = c.finish();
+        // Column 0 is the root struct; a nested column takes the IDs after its own
+        let mut next_column = 1;
+        for c in self.columns.iter_mut() {
+            let first_column = next_column;
+            next_column += c.column_encodings().len();
+            let streams = c.finish_columns();
             // Flush the streams to the writer
-            for s in streams {
+            for (offset, s) in streams {
+                let column = first_column + offset;
                 let (kind, bytes) = s.into_parts();
                 let bytes = self.compressor.compress(&bytes)?;
                 let length = bytes.len();
@@ -186,8 +194,8 @@ impl<W: Write> StripeWriter<W> {
     }
 }
 
-fn create_encoder(field: &FieldRef) -> Box<dyn ColumnStripeEncoder> {
-    match field.data_type() {
+fn create_encoder(data_type: &ArrowDataType) -> Box<dyn ColumnStripeEncoder> {
+    match data_type {
         ArrowDataType::Float32 => Box::new(FloatColumnEncoder::new(ColumnEncoding::Direct)),
         ArrowDataType::Float64 => Box::new(DoubleColumnEncoder::new(ColumnEncoding::Direct)),
         ArrowDataType::Int8 => Box::new(ByteColumnEncoder::new(ColumnEncoding::Direct)),
@@ -222,6 +230,12 @@ fn create_encoder(field: &FieldRef) -> Box<dyn ColumnStripeEncoder> {
         ArrowDataType::Binary => Box::new(BinaryColumnEncoder::new()),
         ArrowDataType::LargeBinary => Box::new(LargeBinaryColumnEncoder::new()),
         ArrowDataType::Boolean => Box::new(BooleanColumnEncoder::new()),
+        ArrowDataType::List(child) => {
+            Box::new(ListColumnEncoder::new(create_encoder(child.data_type())))
+        }
+        ArrowDataType::LargeList(child) => Box::new(LargeListColumnEncoder::new(create_encoder(
+            child.data_type(),
+        ))),
         // TODO: support more datatypes
         _ => unimplemented!("unsupported datatype"),
     }
