@@ -18,7 +18,7 @@
 use std::marker::PhantomData;
 
 use arrow::{
-    array::{Array, ArrayRef, AsArray},
+    array::{Array, ArrayRef, AsArray, OffsetSizeTrait},
     datatypes::{
         ArrowPrimitiveType, ArrowTimestampType, ByteArrayType, Date32Type, Float32Type,
         Float64Type, GenericBinaryType, GenericStringType, Int16Type, Int32Type, Int64Type,
@@ -56,6 +56,19 @@ pub trait ColumnStripeEncoder: EstimateMemory {
     /// Emit buffered streams to be written to the writer, and reset state
     /// in preparation for next stripe.
     fn finish(&mut self) -> Vec<Stream>;
+
+    /// Column encodings of this column followed by those of its children,
+    /// in column ID order (pre-order). A primitive column has only its own.
+    fn column_encodings(&self) -> Vec<ColumnEncoding> {
+        vec![self.column_encoding()]
+    }
+
+    /// Emit the buffered streams of this column and of its children, each
+    /// with the offset of its column ID from this column's ID (0 for this
+    /// column, 1 for its first child, ...), and reset state for the next stripe.
+    fn finish_columns(&mut self) -> Vec<(usize, Stream)> {
+        self.finish().into_iter().map(|s| (0, s)).collect()
+    }
 }
 
 // TODO: simplify these generics, probably overcomplicating things here
@@ -492,3 +505,148 @@ pub type StringColumnEncoder = GenericBinaryColumnEncoder<GenericStringType<i32>
 pub type LargeStringColumnEncoder = GenericBinaryColumnEncoder<GenericStringType<i64>>;
 pub type BinaryColumnEncoder = GenericBinaryColumnEncoder<GenericBinaryType<i32>>;
 pub type LargeBinaryColumnEncoder = GenericBinaryColumnEncoder<GenericBinaryType<i64>>;
+
+/// Encodes a LIST column (Arrow `List` or `LargeList`): an optional Present
+/// stream for null lists, a Length stream with the length of every non-null
+/// list (RLE v2), and the child column holding the items of the non-null
+/// lists one after another.
+pub struct GenericListColumnEncoder<O: OffsetSizeTrait + NInt> {
+    length_encoder: RleV2Encoder<O, UnsignedEncoding>,
+    child: Box<dyn ColumnStripeEncoder>,
+    /// Lazily initialized once we encounter an [`Array`] with a [`NullBuffer`].
+    present: Option<BooleanEncoder>,
+    encoded_count: usize,
+}
+
+impl<O: OffsetSizeTrait + NInt> GenericListColumnEncoder<O> {
+    pub fn new(child: Box<dyn ColumnStripeEncoder>) -> Self {
+        Self {
+            length_encoder: RleV2Encoder::new(),
+            child,
+            present: None,
+            encoded_count: 0,
+        }
+    }
+
+    /// Encode the child items `start..end` of the list array's values.
+    fn encode_items(&mut self, values: &ArrayRef, start: usize, end: usize) -> Result<()> {
+        if end > start {
+            self.child.encode_array(&values.slice(start, end - start))?;
+        }
+        Ok(())
+    }
+
+    fn own_streams(&mut self) -> Vec<Stream> {
+        let length = Stream {
+            kind: StreamType::Length,
+            bytes: self.length_encoder.take_inner(),
+        };
+        self.encoded_count = 0;
+        match &mut self.present {
+            Some(present) => {
+                let present = Stream {
+                    kind: StreamType::Present,
+                    bytes: present.finish(),
+                };
+                vec![length, present]
+            }
+            None => vec![length],
+        }
+    }
+}
+
+impl<O: OffsetSizeTrait + NInt> EstimateMemory for GenericListColumnEncoder<O> {
+    fn estimate_memory_size(&self) -> usize {
+        self.length_encoder.estimate_memory_size()
+            + self.child.estimate_memory_size()
+            + self
+                .present
+                .as_ref()
+                .map(|p| p.estimate_memory_size())
+                .unwrap_or(0)
+    }
+}
+
+impl<O: OffsetSizeTrait + NInt> ColumnStripeEncoder for GenericListColumnEncoder<O> {
+    fn encode_array(&mut self, array: &ArrayRef) -> Result<()> {
+        let list = array.as_list::<O>();
+        let offsets = list.value_offsets();
+        let values = list.values();
+        match list.nulls() {
+            None => {
+                for w in offsets.windows(2) {
+                    self.length_encoder.write_one(w[1] - w[0]);
+                }
+                // A sliced array need not start at offset 0
+                let start = offsets[0].as_usize();
+                let end = offsets[list.len()].as_usize();
+                self.encode_items(values, start, end)?;
+                if let Some(present) = self.present.as_mut() {
+                    present.extend_present(list.len());
+                }
+            }
+            Some(null_buffer) => {
+                let encoded_count = self.encoded_count;
+                let present = self.present.get_or_insert_with(|| {
+                    // Backfill the lists already encoded, which were all non-null
+                    let mut present = BooleanEncoder::new();
+                    present.extend_present(encoded_count);
+                    present
+                });
+                present.extend(null_buffer);
+                // Only the items of non-null lists are written (a null list may
+                // still span items in Arrow); adjacent ranges are encoded at once.
+                let mut run: Option<(usize, usize)> = None;
+                for index in null_buffer.valid_indices() {
+                    let (start, end) = (offsets[index], offsets[index + 1]);
+                    self.length_encoder.write_one(end - start);
+                    let (start, end) = (start.as_usize(), end.as_usize());
+                    run = match run {
+                        Some((run_start, run_end)) if run_end == start => Some((run_start, end)),
+                        Some((run_start, run_end)) => {
+                            self.encode_items(values, run_start, run_end)?;
+                            Some((start, end))
+                        }
+                        None => Some((start, end)),
+                    };
+                }
+                if let Some((run_start, run_end)) = run {
+                    self.encode_items(values, run_start, run_end)?;
+                }
+            }
+        }
+        self.encoded_count += list.len() - list.null_count();
+        Ok(())
+    }
+
+    fn column_encoding(&self) -> ColumnEncoding {
+        ColumnEncoding::DirectV2
+    }
+
+    /// The streams of the list column itself only; use [`Self::finish_columns`]
+    /// to also get the child's.
+    fn finish(&mut self) -> Vec<Stream> {
+        self.own_streams()
+    }
+
+    fn column_encodings(&self) -> Vec<ColumnEncoding> {
+        let mut encodings = vec![self.column_encoding()];
+        encodings.extend(self.child.column_encodings());
+        encodings
+    }
+
+    fn finish_columns(&mut self) -> Vec<(usize, Stream)> {
+        let mut streams: Vec<(usize, Stream)> =
+            self.own_streams().into_iter().map(|s| (0, s)).collect();
+        streams.extend(
+            self.child
+                .finish_columns()
+                .into_iter()
+                .map(|(offset, s)| (offset + 1, s)),
+        );
+        streams
+    }
+}
+
+pub type ListColumnEncoder = GenericListColumnEncoder<i32>;
+pub type LargeListColumnEncoder = GenericListColumnEncoder<i64>;

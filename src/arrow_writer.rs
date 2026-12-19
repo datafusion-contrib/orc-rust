@@ -90,7 +90,7 @@ impl<W: Write> ArrowWriterBuilder<W> {
             .schema
             .fields()
             .iter()
-            .any(|field| matches!(field.data_type(), ArrowDataType::Timestamp(_, None)))
+            .any(|field| has_local_timestamp(field.data_type()))
             .then(|| "UTC".to_owned());
         let compressor = Compressor::new(self.compression, self.compression_block_size)?;
         // Required magic "ORC" bytes at start of file
@@ -189,84 +189,111 @@ impl<W: Write> ArrowWriter<W> {
     }
 }
 
-fn serialize_schema(schema: &SchemaRef) -> Vec<proto::Type> {
-    let mut types = vec![];
+/// Whether `data_type` is, or holds, a timestamp without a timezone (written
+/// in the writer's timezone, which is then set to UTC).
+fn has_local_timestamp(data_type: &ArrowDataType) -> bool {
+    match data_type {
+        ArrowDataType::Timestamp(_, None) => true,
+        ArrowDataType::List(child) | ArrowDataType::LargeList(child) => {
+            has_local_timestamp(child.data_type())
+        }
+        _ => false,
+    }
+}
 
+fn serialize_schema(schema: &SchemaRef) -> Vec<proto::Type> {
     let field_names = schema
         .fields()
         .iter()
         .map(|f| f.name().to_owned())
         .collect();
-    // TODO: consider nested types
-    let subtypes = (1..(schema.fields().len() as u32 + 1)).collect();
+    // The root struct is column 0; its subtypes are filled in below
     let root_type = proto::Type {
         kind: Some(proto::r#type::Kind::Struct.into()),
-        subtypes,
+        subtypes: vec![],
         field_names,
         maximum_length: None,
         precision: None,
         scale: None,
         attributes: vec![],
     };
-    types.push(root_type);
-    for field in schema.fields() {
-        let t = match field.data_type() {
-            ArrowDataType::Float32 => proto::Type {
-                kind: Some(proto::r#type::Kind::Float.into()),
-                ..Default::default()
-            },
-            ArrowDataType::Float64 => proto::Type {
-                kind: Some(proto::r#type::Kind::Double.into()),
-                ..Default::default()
-            },
-            ArrowDataType::Int8 => proto::Type {
-                kind: Some(proto::r#type::Kind::Byte.into()),
-                ..Default::default()
-            },
-            ArrowDataType::Int16 => proto::Type {
-                kind: Some(proto::r#type::Kind::Short.into()),
-                ..Default::default()
-            },
-            ArrowDataType::Int32 => proto::Type {
-                kind: Some(proto::r#type::Kind::Int.into()),
-                ..Default::default()
-            },
-            ArrowDataType::Int64 => proto::Type {
-                kind: Some(proto::r#type::Kind::Long.into()),
-                ..Default::default()
-            },
-            ArrowDataType::Date32 => proto::Type {
-                kind: Some(proto::r#type::Kind::Date.into()),
-                ..Default::default()
-            },
-            ArrowDataType::Timestamp(_, None) => proto::Type {
-                kind: Some(proto::r#type::Kind::Timestamp.into()),
-                ..Default::default()
-            },
-            ArrowDataType::Timestamp(_, Some(timezone)) if timezone.as_ref() == "UTC" => {
-                proto::Type {
-                    kind: Some(proto::r#type::Kind::TimestampInstant.into()),
-                    ..Default::default()
-                }
-            }
-            ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 => proto::Type {
-                kind: Some(proto::r#type::Kind::String.into()),
-                ..Default::default()
-            },
-            ArrowDataType::Binary | ArrowDataType::LargeBinary => proto::Type {
-                kind: Some(proto::r#type::Kind::Binary.into()),
-                ..Default::default()
-            },
-            ArrowDataType::Boolean => proto::Type {
-                kind: Some(proto::r#type::Kind::Boolean.into()),
-                ..Default::default()
-            },
-            // TODO: support more types
-            _ => unimplemented!("unsupported datatype"),
-        };
-        types.push(t);
-    }
+    let mut types = vec![root_type];
+    let subtypes = schema
+        .fields()
+        .iter()
+        .map(|field| serialize_type(field.data_type(), &mut types))
+        .collect();
+    types[0].subtypes = subtypes;
     types
+}
+
+/// Append the ORC type of `data_type` and of its children to `types` in
+/// pre-order (the order the stripe writer gives column IDs in), and return
+/// its column ID.
+fn serialize_type(data_type: &ArrowDataType, types: &mut Vec<proto::Type>) -> u32 {
+    let id = types.len() as u32;
+    let t = match data_type {
+        ArrowDataType::Float32 => proto::Type {
+            kind: Some(proto::r#type::Kind::Float.into()),
+            ..Default::default()
+        },
+        ArrowDataType::Float64 => proto::Type {
+            kind: Some(proto::r#type::Kind::Double.into()),
+            ..Default::default()
+        },
+        ArrowDataType::Int8 => proto::Type {
+            kind: Some(proto::r#type::Kind::Byte.into()),
+            ..Default::default()
+        },
+        ArrowDataType::Int16 => proto::Type {
+            kind: Some(proto::r#type::Kind::Short.into()),
+            ..Default::default()
+        },
+        ArrowDataType::Int32 => proto::Type {
+            kind: Some(proto::r#type::Kind::Int.into()),
+            ..Default::default()
+        },
+        ArrowDataType::Int64 => proto::Type {
+            kind: Some(proto::r#type::Kind::Long.into()),
+            ..Default::default()
+        },
+        ArrowDataType::Date32 => proto::Type {
+            kind: Some(proto::r#type::Kind::Date.into()),
+            ..Default::default()
+        },
+        ArrowDataType::Timestamp(_, None) => proto::Type {
+            kind: Some(proto::r#type::Kind::Timestamp.into()),
+            ..Default::default()
+        },
+        ArrowDataType::Timestamp(_, Some(timezone)) if timezone.as_ref() == "UTC" => proto::Type {
+            kind: Some(proto::r#type::Kind::TimestampInstant.into()),
+            ..Default::default()
+        },
+        ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 => proto::Type {
+            kind: Some(proto::r#type::Kind::String.into()),
+            ..Default::default()
+        },
+        ArrowDataType::Binary | ArrowDataType::LargeBinary => proto::Type {
+            kind: Some(proto::r#type::Kind::Binary.into()),
+            ..Default::default()
+        },
+        ArrowDataType::Boolean => proto::Type {
+            kind: Some(proto::r#type::Kind::Boolean.into()),
+            ..Default::default()
+        },
+        ArrowDataType::List(_) | ArrowDataType::LargeList(_) => proto::Type {
+            kind: Some(proto::r#type::Kind::List.into()),
+            ..Default::default()
+        },
+        // TODO: support more types
+        _ => unimplemented!("unsupported datatype"),
+    };
+    types.push(t);
+    if let ArrowDataType::List(child) | ArrowDataType::LargeList(child) = data_type {
+        let child_id = serialize_type(child.data_type(), types);
+        types[id as usize].subtypes = vec![child_id];
+    }
+    id
 }
 
 fn serialize_footer(stripes: &[StripeInformation], schema: &SchemaRef) -> proto::Footer {
